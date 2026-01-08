@@ -114,7 +114,9 @@ router.put('/:id', auth, async (req, res) => {
 // @access  Private/Admin
 router.delete('/:id', auth, async (req, res) => {
     // 💡 Security check: Only Admins can delete user accounts
+    console.log(req.user.role,"rr")
     if (!isAdmin(req)) {
+
         return res.status(403).json({ msg: 'Authorization denied. Admin access required.' });
     }
 

@@ -14,8 +14,7 @@ const ChatSchema = new mongoose.Schema({
     },
     type: { 
         type: String, 
-        enum: ['text', 'image', 'document'], 
-        default: 'text' 
+enum: ['text', 'image', 'video', 'pdf',"exc","deb","gz",'document'], // Add 'pdf' here        default: 'text' 
     },
     readBy: [{ 
         type: mongoose.Schema.Types.ObjectId, 

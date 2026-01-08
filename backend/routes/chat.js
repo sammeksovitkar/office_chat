@@ -1,4 +1,3 @@
-// office-chat-backend/routes/chat.js (FINAL, WORKING VERSION)
 const express = require('express');
 const router = express.Router();
 const multer = require('multer');
@@ -14,142 +13,140 @@ if (!fs.existsSync(uploadDir)) {
 }
 
 const storage = multer.diskStorage({
-    destination: (req, file, cb) => {
+    destination: (req, file, cb) => {
         cb(null, uploadDir); 
     },
-    filename: (req, file, cb) => {
-        cb(null, file.fieldname + '-' + Date.now() + path.extname(file.originalname));
-    },
+    filename: (req, file, cb) => {
+        cb(null, file.fieldname + '-' + Date.now() + path.extname(file.originalname));
+    },
 });
 
-// 🟢 CRITICAL FIX: Define allowed MIME types explicitly
+// 🟢 UPDATED: Included executable and binary MIME types
 const allowedMimeTypes = [
     'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 
     'application/pdf', 
-    'application/msword', // .doc
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document', // .docx
+    'application/msword', 
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 
     'application/vnd.ms-excel',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', // .xlsx
-    'application/vnd.oasis.opendocument.text', // .odt
-    'text/plain' // .txt
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 
+    'text/plain',
+    'application/x-msdownload',    // .exe standard
+    'application/x-debian-package', // .deb
+    'application/gzip',
+    'application/x-gzip',
+    'application/octet-stream'      // fallback for many binaries
 ];
 
 const upload = multer({
-    storage: storage,
-    limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
-    fileFilter: (req, file, cb) => {
-        // 🟢 CORRECTED LOGIC: Check MIME type against the explicit list
-        if (allowedMimeTypes.includes(file.mimetype.toLowerCase())) {
+    storage: storage,
+    limits: { fileSize: 100 * 1024 * 1024 }, 
+    fileFilter: (req, file, cb) => {
+        const filetypes = /jpeg|jpg|png|gif|pdf|doc|docx|xls|xlsx|odt|txt|deb|apk|exe|gz/;
+        const extname = filetypes.test(path.extname(file.originalname).toLowerCase());
+        const mimetype = allowedMimeTypes.includes(file.mimetype.toLowerCase());
+
+        if (mimetype || extname) {
             return cb(null, true);
         } else {
-            // Reject if MIME type is not allowed
-            cb(new Error('Error: Only images and documents allowed!'), false); 
-        }
-    },
-}).single('file'); 
+            cb(new Error('Error: File type not supported!'), false); 
+        }
+    },
+}).single('file');
 
+// --- Routes ---
 
-// @route   POST api/chats/text
-// @desc    Save a text message to the database
-// @access  Private
+// @route   POST api/chats/text
 router.post('/text', auth, async (req, res) => {
-    const { chatId, content } = req.body;
-    try {
-        const newMessage = new Chat({
-            sender: req.user.id,
-            chatId,
-            content,
-            type: 'text',
+    const { chatId, content } = req.body;
+    try {
+        const newMessage = new Chat({
+            sender: req.user.id,
+            chatId,
+            content,
+            type: 'text',
             timestamp: Date.now(),
-        });
-        const savedMessage = await newMessage.save();
+        });
+        const savedMessage = await newMessage.save();
         await savedMessage.populate('sender', 'name'); 
-        res.status(201).json(savedMessage); 
-    } catch (err) {
-        console.error(err);
-        res.status(500).send('Server Error saving text message');
-    }
+        res.status(201).json(savedMessage); 
+    } catch (err) {
+        console.error("Text Save Error:", err);
+        res.status(500).send('Server Error saving text message');
+    }
 });
 
-// @route   POST api/chats/upload
-// @desc    Handle file upload (photo/document) and save message
-// @access  Private
+// @route   POST api/chats/upload
 router.post('/upload', auth, (req, res) => {
-    upload(req, res, async (err) => {
-        if (err) {
-            // Check for Multer file size/limit error
-            const errorMessage = err.message.includes('size') ? 'Error: File size too large (max 10MB).' : err.message;
-            return res.status(400).json({ msg: errorMessage || 'File upload failed: Check type/size.' });
-        }
-        if (!req.file) {
-            return res.status(400).json({ msg: 'No file selected' });
-        }
+    upload(req, res, async (err) => {
+        if (err) {
+            const errorMessage = err.message.includes('size') ? 'Error: File size too large (max 100MB).' : err.message;
+            return res.status(400).json({ msg: errorMessage });
+        }
+        if (!req.file) {
+            return res.status(400).json({ msg: 'No file selected' });
+        }
 
-        try {
+        try {
             const fileUrl = `/uploads/${req.file.filename}`;
             
-            // 🟢 IMPROVED TYPE DETERMINATION: Handle PDF, Image, and Document separately
+            // Determine message type for DB
             let messageType;
             if (req.file.mimetype.startsWith('image/')) {
                 messageType = 'image';
             } else if (req.file.mimetype === 'application/pdf') {
                 messageType = 'pdf';
             } else {
-                messageType = 'document'; // Catch all other allowed file types
+                // .exe, .deb, and docs fall here
+                messageType = 'document'; 
             }
-            
-            const newMessage = new Chat({
-                sender: req.user.id,
-                chatId: req.body.chatId,
-                content: fileUrl, 
-                type: messageType, // Use the determined type
+            
+            const newMessage = new Chat({
+                sender: req.user.id,
+                chatId: req.body.chatId, // Ensure your frontend sends this in FormData
+                content: fileUrl, 
+                type: messageType,
                 timestamp: Date.now(),
-            });
-            const savedMessage = await newMessage.save();
-            
+            });
+
+            const savedMessage = await newMessage.save();
             await savedMessage.populate('sender', 'name'); 
 
-            res.json(savedMessage);
+            res.json(savedMessage);
             
-        } catch (dbError) {
-            console.error('DB Error during file save:', dbError);
-            res.status(500).send('Server Error processing file message.');
-        }
-    });
+        } catch (dbError) {
+            // 🔴 CRITICAL: This log will tell you if your DB Schema is rejecting the 'document' type
+            console.error('DB Save Error details:', dbError);
+            res.status(500).json({ 
+                msg: 'Server Error processing file message.',
+                error: dbError.message 
+            });
+        }
+    });
 });
 
-// @route   GET api/chats/:chatId
-// @desc    Fetch message history for a specific chat
-// @access  Private
+// @route   GET api/chats/:chatId
 router.get('/:chatId', auth, async (req, res) => {
-    try {
-        const messages = await Chat.find({ chatId: req.params.chatId })
-                                   .populate('sender', 'name staffId') 
-                                   .sort({ timestamp: 1 });
-        res.json(messages);
-    } catch (err) {
-        console.error(err);
-        res.status(500).send('Server Error fetching history');
-    }
+    try {
+        const messages = await Chat.find({ chatId: req.params.chatId })
+                                   .populate('sender', 'name staffId') 
+                                   .sort({ timestamp: 1 });
+        res.json(messages);
+    } catch (err) {
+        res.status(500).send('Server Error fetching history');
+    }
 });
 
-// @route   PUT api/chats/:messageId
-// @desc    Edit a message's content
-// @access  Private
+// @route   PUT api/chats/:messageId
 router.put('/:messageId', auth, async (req, res) => {
-    try {
-        const message = await Chat.findById(req.params.messageId);
-        
-        if (!message) { return res.status(404).json({ msg: 'Message not found' }); }
-        if (message.sender.toString() !== req.user.id) {
-            return res.status(401).json({ msg: 'User not authorized to edit this message' });
-        }
-        
-        message.content = req.body.content;
-        message.edited = true;
-        await message.save();
+    try {
+        const message = await Chat.findById(req.params.messageId);
+        if (!message) return res.status(404).json({ msg: 'Message not found' });
+        if (message.sender.toString() !== req.user.id) return res.status(401).json({ msg: 'Unauthorized' });
         
-        // Ensure req.io is available for broadcasting (requires setup in server.js)
+        message.content = req.body.content;
+        message.edited = true;
+        await message.save();
+        
         if (req.io) {
             req.io.to(message.chatId).emit('message_edited', {
                 messageId: message._id,
@@ -157,50 +154,35 @@ router.put('/:messageId', auth, async (req, res) => {
                 chatId: message.chatId,
             });
         }
-
-        res.json({ msg: 'Message updated and broadcasted' });
-    } catch (err) {
-        console.error(err.message);
-        res.status(500).send('Server Error during message edit');
-    }
+        res.json({ msg: 'Updated' });
+    } catch (err) {
+        res.status(500).send('Server Error');
+    }
 });
 
-// @route   DELETE api/chats/:messageId
-// @desc    Delete a message (for everyone or locally)
-// @access  Private
+// @route   DELETE api/chats/:messageId
 router.delete('/:messageId', auth, async (req, res) => {
-    const { deleteForEveryone } = req.body;
-    
-    try {
-        const message = await Chat.findById(req.params.messageId);
+    const { deleteForEveryone } = req.body;
+    try {
+        const message = await Chat.findById(req.params.messageId);
+        if (!message) return res.status(404).json({ msg: 'Message not found' });
+        if (message.sender.toString() !== req.user.id) return res.status(401).json({ msg: 'Unauthorized' });
 
-        if (!message) { return res.status(404).json({ msg: 'Message not found' }); }
-        if (message.sender.toString() !== req.user.id) {
-            return res.status(401).json({ msg: 'User not authorized to delete this message' });
-        }
-
-        if (deleteForEveryone) {
-            await Chat.deleteOne({ _id: req.params.messageId });
-            
-            // Ensure req.io is available for broadcasting
+        if (deleteForEveryone) {
+            await Chat.deleteOne({ _id: req.params.messageId });
             if (req.io) {
                 req.io.to(message.chatId).emit('message_deleted', {
                     messageId: req.params.messageId,
-                    deleteForEveryone: true,
                     chatId: message.chatId,
                 });
             }
-
-            res.json({ msg: 'Message deleted for everyone' });
-        } else {
-            // Delete for sender only: Client handles the visual removal
-            res.json({ msg: 'Message deleted locally (sender handled)' }); 
-        }
-
-    } catch (err) {
-        console.error(err.message);
-        res.status(500).send('Server Error during message deletion');
-    }
+            res.json({ msg: 'Deleted for everyone' });
+        } else {
+            res.json({ msg: 'Deleted locally' }); 
+        }
+    } catch (err) {
+        res.status(500).send('Server Error');
+    }
 });
 
 module.exports = router;
