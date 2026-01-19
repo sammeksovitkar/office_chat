@@ -1,125 +1,149 @@
-// office-chat-backend/server.js (FINAL, with Status Tracking and File Upload Setup)
-
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
-const jwt = require('jsonwebtoken'); // Import JWT for socket middleware
-
-// --- Model Import ---
-const User = require('./models/User'); 
-
-// --- Configuration ---
+const jwt = require('jsonwebtoken');
 require('dotenv').config();
+
+const User = require('./models/User'); 
+const ActivityLog = require('./models/ActivityLog');
+
 const app = express();
 const server = http.createServer(app);
 const PORT = process.env.PORT || 5000;
 
 // --- Middleware ---
 app.use(cors({
-    origin: [process.env.CORS_ORIGIN,process.env.CORS_ORIGIN2], 
+    origin: [process.env.CORS_ORIGIN, process.env.CORS_ORIGIN2], 
     methods: ['GET', 'POST', 'PUT', 'DELETE'],
 }));
 app.use(express.json());
-
-// 🖼️ CRITICAL: Static file serving for uploads (must match client's SOCKET_URL)
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 // --- Database Connection ---
 mongoose.connect(process.env.MONGO_URI || 'mongodb://localhost:27017/officechat')
-.then(() => console.log('MongoDB connected'))
-.catch(err => console.log('MongoDB connection error:', err));
+    .then(() => console.log('✅ MongoDB connected'))
+    .catch(err => console.log('❌ MongoDB connection error:', err));
 
-
-// --- Socket.IO Setup ---
-const io = new Server(server, {
-    cors: {
-       origin: [process.env.CORS_ORIGIN,process.env.CORS_ORIGIN2], 
-        methods: ['GET', 'POST']
+// --- Activity Log Helper ---
+const logActivity = async (userId, action, details = "", ipAddress = "Unknown", receiverId = null) => {
+    try {
+        await ActivityLog.create({ userId, action, details, ipAddress, receiverId });
+    } catch (err) {
+        console.error("Activity Log Error:", err.message);
     }
-});
+};
 
-// Attach io to request object (for use in routes)
-app.use((req, res, next) => {
-    req.io = io;
-    next();
-});
+// --- IP Address Helper ---
+const getClientIp = (socket) => {
+    const forwarded = socket.handshake.headers['x-forwarded-for'];
+    let ip = forwarded ? forwarded.split(',')[0] : socket.handshake.address;
+    return ip.includes('::ffff:') ? ip.split(':').pop() : ip;
+};
 
-// --- Routing ---
+// --- API Routes ---
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/users', require('./routes/user')); 
 app.use('/api/chats', require('./routes/chat'));
 
+// --- Socket.IO Setup ---
+const io = new Server(server, {
+    cors: { origin: "*", methods: ['GET', 'POST'] }
+});
 
-// --- Socket.IO Status and Chat Logic ---
-let onlineUsers = {}; // Stores { userId: socketId }
-
-// 🔒 Middleware to verify JWT token and attach user data to socket
+// --- Socket Authentication Middleware ---
 io.use(async (socket, next) => {
     const token = socket.handshake.auth.token;
-    if (!token) return next(new Error('Authentication error: Token missing'));
-
+    if (!token) return next(new Error('Authentication error'));
     try {
         const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your_secret_key');
+        const user = await User.findById(decoded.user.id).select('name staffId');
+        if (!user) return next(new Error('User not found'));
         
-        // CRITICAL: Attach user data, including the ID, to the socket object
-        socket.user = decoded.user;
+        // Store user data in socket object
+        socket.user = { 
+            id: user._id.toString(), 
+            name: user.name, 
+            staffId: user.staffId, 
+            ip: getClientIp(socket) 
+        };
         next();
-    } catch (err) {
-        next(new Error('Authentication error: Invalid token'));
+    } catch (err) { 
+        next(new Error('Authentication error')); 
     }
 });
 
+// --- Memory Lock for Active Sessions ---
+const activeSessions = new Set(); 
 
-io.on('connection', (socket) => {
-    // CRITICAL: Get userId from the authenticated socket object
-    const userId = socket.user.id;
-    console.log(`User connected: ${userId} (${socket.id})`);
 
-    // 1. On Connect: Store as online, update DB, broadcast ACTIVE status
-    onlineUsers[userId] = socket.id;
+
+io.on('connection', async (socket) => {
+    const currentUID = socket.user.id;
+    const currentIP = socket.user.ip;
+
+    // 1. Log LOGIN (Only if new session)
+    if (!activeSessions.has(currentUID)) {
+        activeSessions.add(currentUID);
+        await logActivity(currentUID, "LOGIN", "User session started", currentIP);
+    }
     
-    // Update DB and reset lastActive to current time
-    User.findByIdAndUpdate(userId, { lastActive: Date.now() }).exec();
-    
-    // Notify all clients this user is now online
-    io.emit('user_status_update', { userId: userId, isOnline: true });
+    // Update Online Status
+    await User.findByIdAndUpdate(currentUID, { lastActive: Date.now() });
+    io.emit('user_status_update', { userId: currentUID, isOnline: true });
 
+    // 2. Chat & File Upload Logging
+    socket.on('send_message', async (data) => {
+        const targetReceiver = data.receiverId || null;
 
-    // --- Core Chat Handlers ---
-    socket.on('join_chat', (chatId) => {
-        socket.join(chatId);
-        console.log(`User ${userId} joined chat: ${chatId}`);
-    });
-
-    socket.on('typing', (data) => {
-        socket.to(data.chatId).emit('typing_status', data);
-    });
-
-    socket.on('send_message', (data) => {
+        if (data.fileUrl) {
+            const fileInfo = `File: ${data.fileName || 'attachment'} | Path: ${data.fileUrl}`;
+            await logActivity(currentUID, "FILE_UPLOAD", fileInfo, currentIP, targetReceiver);
+        }
+        
+        // Broadcast to specific chat room
         socket.to(data.chatId).emit('receive_message', data);
     });
 
-    // ----------------------------------------------------
-    // 2. On Disconnect: CRITICAL for Last Seen
-    socket.on('disconnect', async () => {
-        console.log(`User disconnected: ${userId}`);
-        
-        // Remove from online list
-        delete onlineUsers[userId];
+    // 3. Log LOGOUT (With Refresh/Reconnect Protection)
+    socket.on('disconnect', () => {
+        const sessionUID = currentUID;
+        const sessionIP = currentIP;
 
-        // Update lastActive in the database
-        const now = Date.now();
-        // Use 'await' to ensure DB update finishes before broadcasting
-        await User.findByIdAndUpdate(userId, { lastActive: now });
-        
-        // Broadcast OFFLINE status with the Last Seen timestamp
-        io.emit('user_status_update', { userId: userId, isOnline: false, lastActive: now });
+        // Delay logging to check if user simply refreshed the page
+        setTimeout(async () => {
+            try {
+                const allSockets = await io.fetchSockets();
+                const isStillConnected = allSockets.some(s => s.user?.id === sessionUID);
+
+                if (!isStillConnected && activeSessions.has(sessionUID)) {
+                    // Remove from active memory
+                    activeSessions.delete(sessionUID); 
+                    
+                    // Log Logout Activity
+                    await logActivity(sessionUID, "LOGOUT", "User session ended", sessionIP);
+                    
+                    // Update Last Seen
+                    const lastActiveTime = Date.now();
+                    await User.findByIdAndUpdate(sessionUID, { lastActive: lastActiveTime });
+                    
+                    // Notify other users
+                    io.emit('user_status_update', { 
+                        userId: sessionUID, 
+                        isOnline: false, 
+                        lastActive: lastActiveTime 
+                    });
+                    
+                    console.log(`✅ LOGOUT recorded for user: ${sessionUID}`);
+                }
+            } catch (err) {
+                console.error("Logout Process Error:", err.message);
+            }
+        }, 3000); // 3-second buffer
     });
 });
 
-
-// --- Server Listener ---
-server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+// --- Start Server ---
+server.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));

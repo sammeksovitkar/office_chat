@@ -7,16 +7,23 @@ const UserSchema = new mongoose.Schema({
     password: { type: String, required: true },
     name: { type: String, required: true, trim: true },
     email: { type: String, required: true, unique: true },
+    
+    // 📱 ADDED MOBILE NUMBER FIELD
+    mobileNumber: { 
+        type: String, 
+        required: true, 
+        unique: true, 
+        trim: true 
+    },
+
     profilePic: { type: String, default: 'uploads/default.jpg' }, 
     isOnline: { type: Boolean, default: false },
     
-    // 🟢 CORRECT LOCATION for lastActive
     lastActive: {
         type: Date,
         default: Date.now 
     }, 
     
-    // 🟢 CORRECT LOCATION for role (outside of lastActive)
     role: { 
         type: String, 
         required: true,
@@ -24,6 +31,6 @@ const UserSchema = new mongoose.Schema({
         default: 'user' 
     },
 
-}, { timestamps: true }); // timestamps is an option for the main schema
+}, { timestamps: true });
 
 module.exports = mongoose.model('User', UserSchema);

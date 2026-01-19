@@ -3,16 +3,37 @@ const router = express.Router();
 const auth = require('../middleware/auth');
 const User = require('../models/User'); 
 const bcrypt = require('bcryptjs'); 
+const nodemailer = require('nodemailer'); // 🟢 Added
+
+// --- 1. Nodemailer Transporter Setup ---
+const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: {
+        user: process.env.EMAIL_USER,
+        pass: process.env.EMAIL_PASS // 16-character App Password
+    },
+    tls: {
+        rejectUnauthorized: false
+    }
+});
+
+// --- 2. Safe Email Helper ---
+const sendEmailSafe = (options) => {
+    transporter.sendMail(options, (error, info) => {
+        if (error) {
+            console.error("📧 Email Notification Failed:", error.message);
+        } else {
+            console.log("✅ Email Notification Sent:", info.response);
+        }
+    });
+};
 
 // --- Helper Function for Admin Check ---
-// Assuming req.user is set by the 'auth' middleware
 const isAdmin = (req) => {
     return req.user && req.user.role === 'admin';
 };
 
 // @route   GET api/users
-// @desc    Get all staff members (excluding password and including lastActive)
-// @access  Private
 router.get('/', auth, async (req, res) => {
     try {
         const users = await User.find().select('-password'); 
@@ -24,31 +45,38 @@ router.get('/', auth, async (req, res) => {
 });
 
 // @route   POST api/users/register
-// @desc    Register a new staff member (Admin functionality)
-// @access  Private (Should be protected by an Admin check, but keeping public access as per your original code)
-router.post('/register', async (req, res) => {
+router.post('/register', auth, async (req, res) => {
     try {
-        const { name, staffId, email, password } = req.body;
+        const { name, staffId, email, password, mobileNumber } = req.body;
         
-        if (await User.findOne({ $or: [{ staffId }, { email }] })) {
-            return res.status(400).json({ msg: 'User ID or Email already exists' });
+        // 🟢 Improved Check: Check for duplicate StaffId, Email, OR Mobile
+        const existingUser = await User.findOne({ 
+            $or: [{ staffId }, { email }, { mobileNumber }] 
+        });
+
+        if (existingUser) {
+            let field = "User ID or Email";
+            if (existingUser.mobileNumber === mobileNumber) field = "Mobile Number";
+            return res.status(400).json({ msg: `${field} already exists` });
         }
 
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(password, salt);
 
-        const newUser = new User({ name, staffId, email, password: hashedPassword, role: 'staff' }); // Default to 'staff'
+        const newUser = new User({ name, staffId, email, password: hashedPassword, mobileNumber, role: 'staff' });
         await newUser.save();
         
-        const userWithoutPassword = {
-            _id: newUser._id,
-            name: newUser.name,
-            staffId: newUser.staffId,
-            email: newUser.email,
-            role: newUser.role,
-        };
-        
-        res.status(201).json({ msg: 'Staff registered successfully.', user: userWithoutPassword });
+        // 🟢 Send Welcome Email
+        sendEmailSafe({
+            from: `"Office Admin" <${process.env.EMAIL_USER}>`,
+            to: email,
+            subject: 'Welcome! Your Account Credentials',
+            html: `<h3>Welcome ${name},</h3>
+                   <p>Your account is ready. Login using:</p>
+                   <p><b>Staff ID:</b> ${staffId}<br><b>Password:</b> ${password}</p>`
+        });
+
+        res.status(201).json({ msg: 'Staff registered successfully.' });
 
     } catch (err) {
         console.error(err.message);
@@ -56,89 +84,88 @@ router.post('/register', async (req, res) => {
     }
 });
 
-// ----------------------------------------------------
-// 🟢 NEW: EDIT/UPDATE USER SERVICE (PUT)
-// ----------------------------------------------------
 // @route   PUT api/users/:id
-// @desc    Update a user's details (Admin only)
-// @access  Private/Admin
 router.put('/:id', auth, async (req, res) => {
-    // 💡 Security check: Only Admins can update user accounts
-    // if (!isAdmin(req)) {
-    //     return res.status(403).json({ msg: 'Authorization denied. Admin access required.' });
-    // }
-
     const userId = req.params.id;
     const updateFields = req.body;
-    let newPassword;
 
     try {
+        // 1. Fetch the user BEFORE updating to see old values
         let user = await User.findById(userId);
+        if (!user) return res.status(404).json({ msg: 'User not found' });
 
-        if (!user) {
-            return res.status(404).json({ msg: 'User not found' });
-        }
+        // 2. Track what is actually being changed
+        let changes = [];
+        const fieldsToTrack = ['name', 'email', 'mobileNumber', 'staffId', 'role'];
         
-        // 1. Handle Password Update (Optional)
+        fieldsToTrack.forEach(field => {
+            if (updateFields[field] && updateFields[field] !== user[field]) {
+                changes.push(`<li><strong>${field}:</strong> Changed from "<i>${user[field]}</i>" to "<b>${updateFields[field]}</b>"</li>`);
+            }
+        });
+
         if (updateFields.password) {
             const salt = await bcrypt.genSalt(10);
-            newPassword = await bcrypt.hash(updateFields.password, salt);
-            updateFields.password = newPassword;
+            updateFields.password = await bcrypt.hash(updateFields.password, salt);
+            changes.push(`<li><strong>Password:</strong> Your password was successfully updated.</li>`);
         }
 
-        // 2. Update the user document
-        // FindByIdAndUpdate returns the old document by default. We use { new: true } to get the updated one.
+        // 3. Perform the update
         user = await User.findByIdAndUpdate(
             userId, 
             { $set: updateFields }, 
-            { new: true, runValidators: true } // Return new document and run Mongoose validators
-        ).select('-password'); // Exclude password from the final response
+            { new: true, runValidators: true }
+        ).select('-password');
 
-        // 3. Return the updated user object (without password)
+        // 4. Only send email if something actually changed
+        if (changes.length > 0) {
+            sendEmailSafe({
+                from: `"Office Security" <${process.env.EMAIL_USER}>`,
+                to: user.email,
+                subject: 'Security Alert: Your Profile was Updated',
+                html: `
+                    <div style="font-family: sans-serif; padding: 20px; border: 1px solid #eee; border-radius: 8px;">
+                        <h2 style="color: #2c3e50;">Account Update Summary</h2>
+                        <p>Hello ${user.name},</p>
+                        <p>The following changes were made to your account on <b>${new Date().toLocaleString()}</b>:</p>
+                        <ul style="background: #fdfdfd; padding: 15px; border: 1px solid #f1f1f1; list-style-type: none;">
+                            ${changes.join('')}
+                        </ul>
+                        <p style="color: #666; font-size: 0.9em;">If you did not authorize these changes, please contact IT support immediately.</p>
+                    </div>`
+            });
+        }
+
         res.json(user);
 
     } catch (err) {
         console.error(err.message);
-        if (err.kind === 'ObjectId') {
-            return res.status(404).json({ msg: 'Invalid User ID format.' });
-        }
         res.status(500).send('Server Error');
     }
 });
 
-// ----------------------------------------------------
-// 🟢 NEW: DELETE USER SERVICE (DELETE)
-// ----------------------------------------------------
 // @route   DELETE api/users/:id
-// @desc    Delete a user (Admin only)
-// @access  Private/Admin
 router.delete('/:id', auth, async (req, res) => {
-    // 💡 Security check: Only Admins can delete user accounts
-    console.log(req.user.role,"rr")
     if (!isAdmin(req)) {
-
         return res.status(403).json({ msg: 'Authorization denied. Admin access required.' });
     }
 
-    const userId = req.params.id;
-
     try {
-        const user = await User.findById(userId);
-
-        if (!user) {
-            return res.status(404).json({ msg: 'User not found' });
-        }
-
-        // Prevent admin from deleting their own account (optional, but wise)
-        if (req.user.id === userId) {
-             return res.status(400).json({ msg: 'Cannot delete your own active account via this endpoint.' });
-        }
+        const user = await User.findById(req.params.id);
+        if (!user) return res.status(404).json({ msg: 'User not found' });
+        if (req.user.id === req.params.id) return res.status(400).json({ msg: 'Cannot delete yourself.' });
         
-        // Remove the user document
-        await User.findByIdAndDelete(userId);
+        await User.findByIdAndDelete(req.params.id);
+
+        // 🟢 Send Deletion Notice
+        sendEmailSafe({
+            from: `"Office Admin" <${process.env.EMAIL_USER}>`,
+            to: user.email,
+            subject: 'Account Deactivated',
+            html: `<p>Hello ${user.name}, your account has been removed by the administrator.</p>`
+        });
 
         res.json({ msg: 'User deleted successfully' });
-
     } catch (err) {
         console.error(err.message);
         res.status(500).send('Server Error');
